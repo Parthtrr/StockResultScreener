@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Show Moneycontrol results status and optionally write per-stock result digests."""
+"""Show Moneycontrol calendar status and optionally write Screener-backed result digests."""
 
 from __future__ import annotations
 
@@ -110,14 +110,26 @@ class ParsedQuarterlyResult:
     raw_lines: list[str]
 
 
+@dataclass
+class ScreenerQuarterStatus:
+    declared: bool
+    parsed: ParsedQuarterlyResult | None
+    source_url: str | None
+    note: str | None
+    latest_label: str | None
+    expected_label: str | None
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Show which companies are scheduled to report on Moneycontrol's "
-            "results calendar, whether same-day results look declared, and "
-            "optionally write per-company result summaries."
+            "results calendar, whether the expected quarter is visible on "
+            "Screener.in, and "
+            "write per-company result summaries."
         )
     )
+    parser.set_defaults(write_files=True)
     parser.add_argument(
         "--date",
         help="Optional YYYY-MM-DD override. Default: today in Asia/Kolkata.",
@@ -130,11 +142,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--write-files",
+        dest="write_files",
         action="store_true",
         help=(
             "Write per-company Markdown result files under "
-            "results_YYYY-MM-DD inside --base-dir."
+            "results/YYYY-MM-DD inside --base-dir. Default: enabled."
         ),
+    )
+    parser.add_argument(
+        "--no-write-files",
+        dest="write_files",
+        action="store_false",
+        help="Skip creating the daily results folder and Markdown files.",
     )
     parser.add_argument(
         "--base-dir",
@@ -572,12 +591,11 @@ def best_moneycontrol_update_match(
     return best_update
 
 
-def build_results_from_moneycontrol(
+def build_results_from_calendar_and_screener(
+    args: argparse.Namespace,
     rows: list[dict[str, Any]],
-    result_calendar_data: dict[str, Any],
     target_date: date,
 ) -> list[ExpectedResult]:
-    updates = result_calendar_data.get("earningsUpdateData", {})
     results: list[ExpectedResult] = []
 
     for row in rows:
@@ -595,14 +613,24 @@ def build_results_from_moneycontrol(
             stock_url=clean_text(row.get("stockUrl")) or None,
         )
 
-        update = best_moneycontrol_update_match(row, updates)
-        if update:
+        snapshot = fetch_moneycontrol_quarterly_page_snapshot(args, result)
+        screener_status = fetch_screener_quarterly_results(args, result, snapshot)
+        if screener_status.declared:
             result.declared = True
-            result.declared_at = format_moneycontrol_timestamp(update.get("creation_date"))
-            result.matched_subject = clean_text(update.get("headline") or update.get("heading"))
-            result.matched_source = update_plain_text(update)
-            result.matched_update_id = clean_text(update.get("id")) or None
-            result.matched_posturl = clean_text(update.get("posturl")) or None
+            result.matched_subject = (
+                f"Screener quarter visible: {screener_status.latest_label or screener_status.expected_label or result.purpose}"
+            )
+            result.matched_source = screener_status.note
+            result.matched_posturl = screener_status.source_url
+
+        if args.debug:
+            status = "declared" if result.declared else "pending"
+            latest_label = screener_status.latest_label or "n/a"
+            expected_label = screener_status.expected_label or "n/a"
+            print(
+                f"[debug] screener {result.symbol}: {status} latest={latest_label} expected={expected_label}",
+                file=sys.stderr,
+            )
 
         results.append(result)
 
@@ -1208,18 +1236,33 @@ def fetch_screener_quarterly_results(
     args: argparse.Namespace,
     result: ExpectedResult,
     snapshot: tuple[str, dict[str, Any]] | None,
-) -> tuple[ParsedQuarterlyResult | None, str | None]:
+) -> ScreenerQuarterStatus:
+    expected_date_key_value = expected_quarter_end_date(result.purpose, result.meeting_date)
+    expected_label = format_quarter_date_key(expected_date_key_value)
+
     if not snapshot:
-        return None, "Screener.in check could not run because no company symbol could be resolved."
+        return ScreenerQuarterStatus(
+            declared=False,
+            parsed=None,
+            source_url=None,
+            note="Screener.in check could not run because no company symbol could be resolved.",
+            latest_label=None,
+            expected_label=expected_label,
+        )
 
     _, page_data = snapshot
     candidates = build_screener_candidate_urls(page_data)
     if not candidates:
-        return None, "Screener.in check could not run because no Screener company code could be resolved."
+        return ScreenerQuarterStatus(
+            declared=False,
+            parsed=None,
+            source_url=None,
+            note="Screener.in check could not run because no Screener company code could be resolved.",
+            latest_label=None,
+            expected_label=expected_label,
+        )
 
     timeout_sec = max(args.timeout_ms / 1000, 10)
-    expected_date_key_value = expected_quarter_end_date(result.purpose, result.meeting_date)
-    expected_label = format_quarter_date_key(expected_date_key_value)
     latest_seen_label: str | None = None
 
     for candidate_url, view_label in candidates:
@@ -1237,18 +1280,74 @@ def fetch_screener_quarterly_results(
         if latest_label:
             latest_seen_label = latest_label
         if parsed:
-            return parsed, f"Latest quarter is visible on Screener.in ({candidate_url})."
+            return ScreenerQuarterStatus(
+                declared=True,
+                parsed=parsed,
+                source_url=candidate_url,
+                note=f"Latest quarter is visible on Screener.in ({candidate_url}).",
+                latest_label=latest_label,
+                expected_label=expected_label,
+            )
         if latest_date_key and expected_date_key_value and latest_date_key == expected_date_key_value:
-            return parsed, f"Latest quarter is visible on Screener.in ({candidate_url})."
+            note = (
+                f"Latest quarter is visible on Screener.in ({candidate_url}), "
+                "but the quarterly table could not be parsed cleanly."
+            )
+            minimal_parsed = ParsedQuarterlyResult(
+                source_kind="screener_quarterly_results",
+                source_url=candidate_url,
+                source_note=note,
+                result_type=result.purpose,
+                unit=None,
+                current_label=latest_label or expected_label,
+                previous_label=None,
+                yoy_label=None,
+                narrative_lines=[note],
+                metrics=[],
+                raw_lines=[
+                    note,
+                    f"Screener page: {candidate_url}",
+                    f"Latest visible quarter: {latest_label or expected_label or latest_date_key}",
+                ],
+            )
+            return ScreenerQuarterStatus(
+                declared=True,
+                parsed=minimal_parsed,
+                source_url=candidate_url,
+                note=note,
+                latest_label=latest_label,
+                expected_label=expected_label,
+            )
 
     if expected_label and latest_seen_label:
-        return None, (
-            f"Screener.in was checked, but its latest visible quarter is `{latest_seen_label}` "
-            f"instead of the expected `{expected_label}`."
+        return ScreenerQuarterStatus(
+            declared=False,
+            parsed=None,
+            source_url=None,
+            note=(
+                f"Screener.in was checked, but its latest visible quarter is `{latest_seen_label}` "
+                f"instead of the expected `{expected_label}`."
+            ),
+            latest_label=latest_seen_label,
+            expected_label=expected_label,
         )
     if latest_seen_label:
-        return None, f"Screener.in was checked and its latest visible quarter is `{latest_seen_label}`."
-    return None, "Screener.in was checked, but the Quarterly Results table was not available."
+        return ScreenerQuarterStatus(
+            declared=False,
+            parsed=None,
+            source_url=None,
+            note=f"Screener.in was checked and its latest visible quarter is `{latest_seen_label}`.",
+            latest_label=latest_seen_label,
+            expected_label=expected_label,
+        )
+    return ScreenerQuarterStatus(
+        declared=False,
+        parsed=None,
+        source_url=None,
+        note="Screener.in was checked, but the Quarterly Results table was not available.",
+        latest_label=None,
+        expected_label=expected_label,
+    )
 
 
 def score_candidate_related_article(
@@ -1292,51 +1391,10 @@ def score_candidate_related_article(
 def resolve_preferred_result_source(
     args: argparse.Namespace,
     result: ExpectedResult,
-    primary_update: dict[str, Any] | None,
-    target_date: date,
-) -> tuple[dict[str, Any] | None, ParsedQuarterlyResult | None]:
-    primary_url = full_moneycontrol_url(clean_text(primary_update.get("posturl")) if primary_update else result.matched_posturl)
-    primary_parsed = parse_quarterly_result_body(
-        primary_update.get("body") if primary_update else "",
-        source_url=primary_url,
-        source_note="Parsed from the matched Moneycontrol earnings article.",
-    )
-    best_article = primary_update
-    best_parsed = primary_parsed
-    best_score = score_candidate_related_article(result, primary_update, primary_parsed)
-    if result.sc_id:
-        for article in fetch_related_news_articles(args, result.sc_id, limit=20):
-            if moneycontrol_timestamp_date(article.get("creation_date")) != target_date:
-                continue
-            article_url = full_moneycontrol_url(clean_text(article.get("posturl")))
-            parsed = parse_quarterly_result_body(
-                article.get("body"),
-                source_url=article_url,
-                source_note="Parsed from a same-day Moneycontrol stock-specific result article.",
-            )
-            score = score_candidate_related_article(result, article, parsed)
-            if score > best_score:
-                best_score = score
-                best_article = article
-                best_parsed = parsed
-
+) -> ParsedQuarterlyResult | None:
     quarterly_snapshot = fetch_moneycontrol_quarterly_page_snapshot(args, result)
-    screener_parsed, screener_note = fetch_screener_quarterly_results(args, result, quarterly_snapshot)
-    if best_parsed:
-        best_parsed.source_note = merge_notes(best_parsed.source_note, screener_note)
-
-    if has_detailed_metric_table(best_parsed):
-        return best_article, best_parsed
-
-    if screener_parsed:
-        return best_article, screener_parsed
-
-    overview_parsed = fetch_quarterly_results_overview(args, result, snapshot=quarterly_snapshot)
-    if overview_parsed:
-        overview_parsed.source_note = merge_notes(overview_parsed.source_note, screener_note)
-        return best_article, overview_parsed
-
-    return best_article, best_parsed
+    screener_status = fetch_screener_quarterly_results(args, result, quarterly_snapshot)
+    return screener_status.parsed
 
 
 def find_metric(metrics: list[ParsedMetric], aliases: tuple[str, ...]) -> ParsedMetric | None:
@@ -1348,11 +1406,8 @@ def find_metric(metrics: list[ParsedMetric], aliases: tuple[str, ...]) -> Parsed
     return None
 
 
-def select_key_metrics(parsed: ParsedQuarterlyResult | None) -> list[tuple[str, ParsedMetric]]:
-    if parsed is None:
-        return []
-
-    rules = [
+def highlight_metric_specs() -> list[tuple[str, tuple[str, ...]]]:
+    return [
         (
             "Revenue",
             (
@@ -1364,50 +1419,47 @@ def select_key_metrics(parsed: ParsedQuarterlyResult | None) -> list[tuple[str, 
                 "Net Sales",
             ),
         ),
-        ("Gross Profit", ("Gross Profit",)),
-        (
-            "Profit Before Tax",
-            (
-                "Profit before tax",
-                "P/L Before Tax",
-                "P/L Before Exceptional Items & Tax",
-                "P/L Before Int. Excpt. Items & Tax",
-            ),
-        ),
         (
             "Net Profit",
             (
                 "Net Profit/(Loss) For the Period",
                 "P/L After Tax from Ordinary Activities",
                 "Net Profit",
+                "Profit After Tax",
+                "PAT",
             ),
         ),
-        ("Basic EPS", ("Basic EPS", "EPS in Rs")),
+        (
+            "Expenses",
+            (
+                "Expenses",
+                "Total Expenses",
+            ),
+        ),
+        (
+            "EPS",
+            (
+                "EPS in Rs",
+                "Basic EPS",
+                "Diluted EPS",
+                "Earnings Per Share",
+                "EPS",
+            ),
+        ),
     ]
 
-    picked: list[tuple[str, ParsedMetric]] = []
-    used_metric_keys: set[str] = set()
-    for label, aliases in rules:
-        metric = find_metric(parsed.metrics, aliases)
-        if not metric:
-            continue
-        metric_key = canonical_metric_key(metric.name)
-        if metric_key in used_metric_keys:
-            continue
-        used_metric_keys.add(metric_key)
-        picked.append((label, metric))
 
-    if len(picked) < 4:
-        for metric in parsed.metrics:
-            metric_key = canonical_metric_key(metric.name)
-            if metric_key in used_metric_keys:
-                continue
-            used_metric_keys.add(metric_key)
-            picked.append((metric.name, metric))
-            if len(picked) >= 4:
-                break
+def select_highlight_metrics(parsed: ParsedQuarterlyResult | None) -> list[tuple[str, ParsedMetric | None]]:
+    if parsed is None:
+        return [(label, None) for label, _ in highlight_metric_specs()]
+    return [(label, find_metric(parsed.metrics, aliases)) for label, aliases in highlight_metric_specs()]
 
-    return picked
+
+def metric_cell(metric: ParsedMetric | None, attr: str) -> str:
+    if metric is None:
+        return "n/a"
+    text = clean_text(getattr(metric, attr, None))
+    return text or "n/a"
 
 
 def markdown_escape(value: str | None) -> str:
@@ -1452,6 +1504,34 @@ def render_metric_table(
     return "\n".join(rows)
 
 
+def render_highlight_metric_table(
+    metrics: list[tuple[str, ParsedMetric | None]],
+    *,
+    current_label: str | None,
+    previous_label: str | None,
+    yoy_label: str | None,
+) -> str:
+    header_current = current_label or "Current Quarter"
+    header_previous = previous_label or "Previous Quarter"
+    header_yoy = yoy_label or "Previous Year Same Quarter"
+    rows = [
+        f"| Metric | {header_current} | {header_previous} | {header_yoy} |",
+        "|---|---:|---:|---:|",
+    ]
+
+    for label, metric in metrics:
+        rows.append(
+            "| {label} | {current} | {previous} | {yoy} |".format(
+                label=markdown_escape(label),
+                current=markdown_escape(metric_cell(metric, "current")),
+                previous=markdown_escape(metric_cell(metric, "previous")),
+                yoy=markdown_escape(metric_cell(metric, "yoy")),
+            )
+        )
+
+    return "\n".join(rows)
+
+
 def full_moneycontrol_url(posturl: str | None) -> str | None:
     if not posturl:
         return None
@@ -1460,41 +1540,68 @@ def full_moneycontrol_url(posturl: str | None) -> str | None:
     return f"{MONEYCONTROL_ROOT_URL}/{posturl.lstrip('/')}"
 
 
-def slugify_filename(value: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "_", clean_text(value).lower())
-    slug = slug.strip("_")
-    return slug or "result"
+def extract_quarter_token(value: str | None) -> str:
+    match = re.search(r"\bQ([1-4])\b", clean_text(value), flags=re.IGNORECASE)
+    if match:
+        return f"Q{match.group(1)}"
+    return "Results"
+
+
+def compact_filename_token(value: str | None) -> str:
+    tokens = re.findall(r"[A-Za-z0-9]+", clean_text(value))
+    if not tokens:
+        return "Stock"
+    return "".join(tokens)
 
 
 def image_prompt_lines(
-    company_name: str,
+    result: ExpectedResult,
     parsed: ParsedQuarterlyResult | None,
 ) -> list[str]:
-    key_metrics = select_key_metrics(parsed)
-    unit_text = parsed.unit or "reported units"
-    current_label = parsed.current_label or "Current quarter"
+    highlight_metrics = select_highlight_metrics(parsed)
+    unit_text = parsed.unit if parsed and parsed.unit else "Rs. Cr."
+    current_label = parsed.current_label if parsed and parsed.current_label else "Current quarter"
+    previous_label = parsed.previous_label if parsed and parsed.previous_label else "Previous quarter"
+    yoy_label = parsed.yoy_label if parsed and parsed.yoy_label else "Previous year same quarter"
+    result_type_text = parsed.result_type if parsed and parsed.result_type else result.purpose
     lines = [
-        f'Create a premium square 1:1 financial-results summary image for "{company_name}".',
-        "Use only the numbers present in this file. Do not invent or estimate anything.",
-        f'Heading: "{company_name} ({unit_text})".',
-        f'Subheading: "{current_label} results".',
-        "Main layout should be a compact editorial results card with rows in this exact style:",
-        "Metric - Current | QoQ | YoY",
-        "Use large legible typography, strong alignment, and generous spacing.",
-        "Style: clean Indian-markets earnings card, white or warm-cream background, deep navy text, muted gold accents, minimal design.",
-        "Avoid stock charts, logos, people, fake icons, or extra narrative text.",
+        f'Create a premium YouTube Shorts 9:16 vertical financial-results poster for "{result.company_name}".',
+        "Use the provided reference image only as composition inspiration. Match the visual hierarchy and premium feel, not the exact text or branding.",
+        "Canvas: 1080x1920 portrait, optimized for YouTube Shorts, Instagram Reels, or other vertical video covers.",
+        "Visual direction: premium Indian-markets quarterly results poster, bright white-to-light-grey background, subtle business backdrop, deep navy headlines, polished infographic layout, soft shadows, and crisp high-contrast typography.",
+        "Top section: use a strong but not oversized company name, a bold QUARTERLY RESULTS banner, and a smaller subtitle line for the reporting type and units.",
+        "Keep the company name heading medium-large, not dominating the poster. It should feel premium and readable without taking too much vertical space.",
+        "Middle strip: four compact KPI cards for Revenue, Net Profit, Expenses, and EPS. Each card must show QoQ and YoY percentage change.",
+        "Lower body: four stacked metric panels, one for Revenue, one for Net Profit, one for Expenses, and one for EPS. In each panel, show three pedestal or tower-style columns for current quarter, previous quarter, and same quarter last year, similar to the reference composition.",
+        "Color mapping: Revenue blue, Net Profit green, Expenses orange, EPS purple.",
+        "Use a small company logo near the top-left only if a clean recognizable logo is available. Otherwise use a small subtle symbolic logo or brand-style icon related to the company's business. Keep it understated and much smaller than the title.",
+        "Leave a clean bottom breathing area with minimal or no text in roughly the bottom 6-10% of the canvas so the design does not feel cramped and platform UI overlays do not collide with the artwork.",
+        "Avoid stock charts, candlesticks, people, watermarks, fake numbers, or unnecessary paragraphs.",
+        f'Headline text: "{result.company_name}".',
+        'Banner text: "QUARTERLY RESULTS".',
+        f'Subtitle text: "{result_type_text} figures ({unit_text})".',
+        (
+            "Quarter labels: "
+            f'current = "{current_label}", previous quarter = "{previous_label}", '
+            f'same quarter last year = "{yoy_label}".'
+        ),
+        "Use only these exact metric values:",
     ]
 
-    if key_metrics:
-        lines.append("Data to place:")
-        for label, metric in key_metrics:
-            lines.append(
-                f"- {label} - {metric.current} | {metric.qoq_change or 'n/a'} | {metric.yoy_change or 'n/a'}"
+    for label, metric in highlight_metrics:
+        lines.append(
+            "- {label}: current {current}, previous quarter {previous}, previous year same quarter {yoy}, QoQ {qoq}, YoY {yoy_change}.".format(
+                label=label,
+                current=metric_cell(metric, "current"),
+                previous=metric_cell(metric, "previous"),
+                yoy=metric_cell(metric, "yoy"),
+                qoq=metric_cell(metric, "qoq_change"),
+                yoy_change=metric_cell(metric, "yoy_change"),
             )
-        lines.append("- Keep EPS labeled as EPS or Rs/share if you include it.")
-        return lines
+        )
 
-    lines.append("If metric rows are unavailable, use the narrative summary from this file and keep the design minimal.")
+    lines.append("For Revenue, Net Profit, and Expenses, display values in the reported unit. For EPS, clearly show Rs/share.")
+    lines.append("The final image should feel like the attached reference poster, but fully customized to this company and these exact numbers.")
     return lines
 
 
@@ -1511,8 +1618,8 @@ def build_company_markdown(
         body_lines = article_body_lines
     else:
         body_lines = parsed.raw_lines if parsed else []
-    key_metric_table = render_metric_table(
-        select_key_metrics(parsed),
+    highlight_metric_table = render_highlight_metric_table(
+        select_highlight_metrics(parsed),
         current_label=parsed.current_label if parsed else None,
         previous_label=parsed.previous_label if parsed else None,
         yoy_label=parsed.yoy_label if parsed else None,
@@ -1527,7 +1634,7 @@ def build_company_markdown(
     lines = [f"# {result.company_name}", ""]
     lines.append(f"- Symbol: `{result.symbol}`")
     lines.append(f"- Result date: `{result.meeting_date}`")
-    lines.append(f"- Result type: `{parsed.result_type or result.purpose}`")
+    lines.append(f"- Result type: `{parsed.result_type if parsed and parsed.result_type else result.purpose}`")
     lines.append(f"- Declared at: `{result.declared_at or 'n/a'}`")
     lines.append(f"- Matched update: {result.matched_subject or 'n/a'}")
     if parsed and parsed.current_label and parsed.previous_label and parsed.yoy_label:
@@ -1538,13 +1645,13 @@ def build_company_markdown(
     if parsed and parsed.unit:
         lines.append(f"- Reporting unit: `{parsed.unit}`")
     if article_url:
-        lines.append(f"- Source article: {article_url}")
+        lines.append(f"- Source page: {article_url}")
     if parsed and parsed.source_url and parsed.source_url != article_url:
         lines.append(f"- Structured data source: {parsed.source_url}")
     if parsed and parsed.source_note:
         lines.append(f"- Parsing note: {parsed.source_note}")
 
-    lines.extend(["", "## Key Metrics", "", key_metric_table, ""])
+    lines.extend(["", "## Poster Metrics", "", highlight_metric_table, ""])
 
     if parsed and parsed.narrative_lines:
         lines.extend(["## Result Summary", ""])
@@ -1558,20 +1665,11 @@ def build_company_markdown(
     if body_lines:
         lines.extend(body_lines)
     else:
-        lines.append("No result body was available in the matched Moneycontrol update.")
-    lines.extend(["```", "", "## Image Prompt", ""])
-    lines.extend(image_prompt_lines(result.company_name, parsed))
+        lines.append("No result body was available beyond the matched Screener quarterly table.")
+    lines.extend(["```", "", "## YouTube Shorts Image Prompt", ""])
+    lines.extend(image_prompt_lines(result, parsed))
     lines.append("")
     return "\n".join(lines)
-
-
-def update_lookup_by_id(raw_updates: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    lookup: dict[str, dict[str, Any]] = {}
-    for item in iter_update_items(raw_updates):
-        update_id = clean_text(item.get("id"))
-        if update_id:
-            lookup[update_id] = item
-    return lookup
 
 
 def next_company_file_path(
@@ -1579,10 +1677,12 @@ def next_company_file_path(
     result: ExpectedResult,
     used_names: set[str],
 ) -> Path:
-    base_name = slugify_filename(result.company_name) or slugify_filename(result.symbol)
+    symbol_token = compact_filename_token(result.symbol) or compact_filename_token(result.company_name)
+    quarter_token = extract_quarter_token(result.purpose)
+    base_name = f"{symbol_token}_{quarter_token}"
     candidate = base_name
     if candidate in used_names:
-        symbol_slug = slugify_filename(result.symbol)
+        symbol_slug = compact_filename_token(result.symbol)
         if symbol_slug and symbol_slug != candidate:
             candidate = f"{candidate}_{symbol_slug}"
         suffix = 2
@@ -1626,24 +1726,21 @@ def write_result_files(
     args: argparse.Namespace,
     target_date: date,
     results: list[ExpectedResult],
-    result_calendar_data: dict[str, Any],
 ) -> tuple[Path, Path, list[Path]]:
-    output_dir = resolve_base_dir(args.base_dir) / f"results_{target_date.isoformat()}"
+    output_dir = resolve_base_dir(args.base_dir) / "results" / target_date.isoformat()
     output_dir.mkdir(parents=True, exist_ok=True)
     if args.debug:
         print(f"[debug] writing result files under {output_dir}", file=sys.stderr)
 
-    updates_by_id = update_lookup_by_id(result_calendar_data.get("earningsUpdateData", {}))
     company_files: list[Path] = []
     used_names: set[str] = set()
 
     for result in results:
         if not result.declared:
             continue
-        update = updates_by_id.get(result.matched_update_id or "")
-        resolved_update, parsed = resolve_preferred_result_source(args, result, update, target_date)
+        parsed = resolve_preferred_result_source(args, result)
         file_path = next_company_file_path(output_dir, result, used_names)
-        file_path.write_text(build_company_markdown(result, resolved_update, parsed), encoding="utf-8")
+        file_path.write_text(build_company_markdown(result, None, parsed), encoding="utf-8")
         company_files.append(file_path)
         if args.debug:
             print(f"[debug] wrote {file_path}", file=sys.stderr)
@@ -1658,7 +1755,7 @@ def main() -> None:
 
     result_calendar_data = fetch_moneycontrol_result_calendar(args, target_date)
     rows = fetch_all_moneycontrol_calendar_rows(args, target_date, result_calendar_data)
-    results = build_results_from_moneycontrol(rows, result_calendar_data, target_date)
+    results = build_results_from_calendar_and_screener(args, rows, target_date)
 
     output_dir: Path | None = None
     summary_file: Path | None = None
@@ -1668,7 +1765,6 @@ def main() -> None:
             args,
             target_date,
             results,
-            result_calendar_data,
         )
 
     if args.output == "json":
